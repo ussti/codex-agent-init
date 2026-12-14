@@ -1,0 +1,9 @@
+codex-agent-init
+Copyright 2026 codex-agent-init contributors
+
+The Telegram runtime is Codex CLI Telegram Plugin by Dashi Eshiev (qwwiwi) and contributors,
+https://github.com/qwwiwi/codex-cli-telegram-plugin, Apache License 2.0. It is downloaded at
+install time at the version pinned in versions.env and is not modified by this project.
+
+The skill kit comes from tg-agent-init, https://github.com/ussti/tg-agent-init,
+downloaded at install time at the version pinned in versions.env.

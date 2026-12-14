@@ -1,0 +1,21 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned kit
+        run: |
+          . ./versions.env
+          git clone -q "$KIT_REPO" "$RUNNER_TEMP/kit"
+          git -C "$RUNNER_TEMP/kit" checkout -q "$KIT_REF"
+      - name: kit-env tests
+        run: bash tests/kit-env.test.sh
+      - name: install tests
+        run: KIT_CHECKOUT="$RUNNER_TEMP/kit" bash tests/install.test.sh
+      - name: shellcheck
+        run: shellcheck install.sh update.sh bin/kit-env tests/*.sh

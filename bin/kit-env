@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# kit-env <command> [args...]   export the kit's API keys, then exec the command
+# kit-env --export              print `export NAME="value"` lines for a login shell to source
+# Codex runs skills with an allowlisted environment (only PATH, HOME, ...), so keys cannot
+# be inherited; this wrapper reads them from a fixed path under HOME instead.
+# The key file is parsed, never sourced: only *_API_KEY="value" lines with a plain value load,
+# and a variable already set in the environment is left as is.
+set -euo pipefail
+
+KEYS_FILE="${AGENT_KEYS_FILE:-$HOME/.config/codex-agent-init/keys.env}"
+LINE_RE='^([A-Z][A-Z0-9_]*_API_KEY)="([^"$`\\[:space:]]*)"$'
+
+print_only=0
+if [ "${1:-}" = "--export" ]; then
+  print_only=1
+elif [ "$#" -eq 0 ]; then
+  echo "usage: kit-env <command> [args...]" >&2
+  exit 2
+fi
+
+if [ -f "$KEYS_FILE" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ $line =~ $LINE_RE ]]; then
+      name="${BASH_REMATCH[1]}"
+      if [ -n "${!name+x}" ]; then
+        continue
+      elif [ "$print_only" = 1 ]; then
+        printf 'export %s="%s"\n' "$name" "${BASH_REMATCH[2]}"
+      else
+        export "$name=${BASH_REMATCH[2]}"
+      fi
+    fi
+  done < "$KEYS_FILE"
+fi
+
+[ "$print_only" = 1 ] && exit 0
+exec "$@"
