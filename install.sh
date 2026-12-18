@@ -199,7 +199,11 @@ plugin_args=(--agent-name "$agent_name" --workspace "$workspace")
 [ -z "$owner_id" ] || plugin_args+=(--owner-id "$owner_id")
 [ "$start" = 0 ] || plugin_args+=(--start)
 plugin_args+=("${passthrough[@]}")
-bash "$PLUGIN_DIR/install.sh" "${plugin_args[@]}"
+# Plugin exit 3 = installed, but the owner must act (a root step); see its setup-final-check.ts.
+# Finish our own steps then, and hand the 3 back at the end. Any other failure stops here.
+plugin_rc=0
+bash "$PLUGIN_DIR/install.sh" "${plugin_args[@]}" || plugin_rc=$?
+[ "$plugin_rc" = 0 ] || [ "$plugin_rc" = 3 ] || exit "$plugin_rc"
 AGENT_KEYS_FILE="$KEYS_FILE" CAI_PREFIX="$PREFIX" "$BIN/voice-key-sync"
 
 # --- 5. AGENTS.md + backup ----------------------------------------------------------------
@@ -227,3 +231,7 @@ say "один раз от root (администратор сервера), ес
 say "  1. строка sudo install, которую выше напечатал установщик плагина: защита команд агента."
 say "     Затем повтори ./install.sh --agent-name $agent_name --hooks, чтобы агент получил полный доступ."
 say "  2. sudo chattr +i $CODEX_HOME/AGENTS.md: защита инструкций, без нее /doctor предупреждает."
+if [ "$plugin_rc" = 3 ]; then
+  say "установка завершена, но нужен шаг от root: см. блок «ТРЕБУЕТСЯ ДЕЙСТВИЕ» выше."
+  exit 3
+fi

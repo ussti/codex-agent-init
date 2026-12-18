@@ -47,6 +47,7 @@ ws=""; while (( $# )); do [ "$1" = --workspace ] && ws="$2"; shift; done
 d="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$d/plugin"
 [ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
 mkdir -p "$ws"; [ -e "$ws/AGENTS.md" ] || printf '# Профиль агента\n\nстартовый текст\n' > "$ws/AGENTS.md"
+exit "${FAKE_PLUGIN_RC:-0}"
 EOF
 chmod +x "$PSRC/install.sh"
 git -C "$PSRC" init -q && git -C "$PSRC" add . \
@@ -154,6 +155,16 @@ rc=0; env PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEP
 args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
 [ "$rc" = 0 ] && case "$args" in *"--agent-name Test --workspace $HOME/agent"*) true ;; *) false ;; esac \
   && pass "update.sh reruns install with saved settings" || { bad "update rc=$rc args=$args"; tail -5 "$T/out4"; }
+
+# plugin exit 3 = installed, but the owner must act (root step): finish our steps, keep rc 3
+rm -f "$HOME/.codex/AGENTS.md"
+rc=0; run_install FAKE_PLUGIN_RC=3 > "$T/out6" 2>&1 || rc=$?
+[ "$rc" = 3 ] && [ -e "$HOME/.codex/AGENTS.md" ] && grep -q 'chattr' "$T/out6" \
+  && pass "plugin rc 3: steps finished, rc 3 kept" || { bad "plugin rc3 rc=$rc"; tail -5 "$T/out6"; }
+rm -f "$HOME/.codex/AGENTS.md"
+rc=0; run_install FAKE_PLUGIN_RC=1 > "$T/out7" 2>&1 || rc=$?
+[ "$rc" = 1 ] && [ ! -e "$HOME/.codex/AGENTS.md" ] \
+  && pass "plugin failure stops install" || bad "plugin rc1 rc=$rc"
 
 rc=0; run_install FAKE_CODEX_VERSION=0.142.3 > "$T/out3" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q '0.177.1' "$T/out3" && pass "old codex refused" || bad "old codex rc=$rc"
