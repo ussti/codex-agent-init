@@ -34,6 +34,7 @@ usage() {
   cat <<'HELP'
 Использование:
   ./install.sh --agent-name ИМЯ [--workspace ПАПКА] [--token-file ФАЙЛ] [--owner-id ID] [--start]
+               [--hooks | --no-hooks] [--approval-mode never|standard|risky]
   ./install.sh --dry-run
 
 --agent-name  имя агента (обязательно)
@@ -41,6 +42,9 @@ usage() {
 --token-file  файл с токеном бота (права 600); без него плагин спросит токен сам
 --owner-id    Telegram ID владельца; без него плагин свяжет личку кодом
 --start       сразу включить службу агента (нужен вход в Codex: codex login --device-auth)
+--hooks, --no-hooks, --approval-mode  передаются установщику плагина как есть.
+              После шага от root (строка sudo install, которую печатает плагин) повтори
+              установку с --hooks: только тогда агент получает полный доступ к командам.
 HELP
 }
 
@@ -55,6 +59,7 @@ pin() {
 }
 
 agent_name=""; workspace="$HOME/agent"; token_file=""; owner_id=""; start=0; dry_run=0
+passthrough=()  # plugin installer flags we only forward
 while (( $# )); do
   case "$1" in
     --agent-name|--workspace|--token-file|--owner-id)
@@ -65,6 +70,10 @@ while (( $# )); do
       esac
       shift 2 ;;
     --start) start=1; shift ;;
+    --hooks|--no-hooks) passthrough+=("$1"); shift ;;
+    --approval-mode)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "после $1 нужно значение"
+      passthrough+=("$1" "$2"); shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "неизвестный параметр $1, смотри ./install.sh --help" ;;
@@ -84,6 +93,7 @@ fi
 for bin in git python3 crontab; do
   command -v "$bin" > /dev/null || die "не найдена программа $bin"
 done
+command -v bun > /dev/null || die "не найден bun (на нем работает бот): npm install -g bun"
 command -v codex > /dev/null || die "не найден codex: npm install -g @openai/codex"
 CODEX_MIN="$(pin CODEX_MIN)"
 codex_version="$(codex --version 2> /dev/null | awk '{print $NF}')"
@@ -143,11 +153,16 @@ say "скиллы в $CODEX_HOME/skills"
 for skill in "${V1_SKILLS[@]}"; do install_skill "$skill"; done
 
 # --- 3. keys ------------------------------------------------------------------------------
+BIN="$PREFIX/bin"
+mkdir -p "$BIN"
 install -m 755 "$ROOT/bin/kit-env" "$LOCAL_BIN/kit-env"
+install -m 755 "$ROOT/bin/voice-key-sync" "$BIN/voice-key-sync"
+# After the kit's agent-keys, hand the voice key to the plugin (it reads only its own .env).
 cat > "$LOCAL_BIN/agent-keys" <<EOF
 #!/bin/sh
 # Adds service keys for the kit skills. Written by codex-agent-init.
-AGENT_KEYS_FILE="$KEYS_FILE" exec python3 "$KIT_WS/kit/bin/agent-keys" "\$@"
+AGENT_KEYS_FILE="$KEYS_FILE" python3 "$KIT_WS/kit/bin/agent-keys" "\$@" || exit \$?
+AGENT_KEYS_FILE="$KEYS_FILE" CAI_PREFIX="$PREFIX" exec "$BIN/voice-key-sync"
 EOF
 chmod 755 "$LOCAL_BIN/agent-keys"
 
@@ -183,14 +198,21 @@ plugin_args=(--agent-name "$agent_name" --workspace "$workspace")
 [ -z "$token_file" ] || plugin_args+=(--non-interactive --token-file "$token_file")
 [ -z "$owner_id" ] || plugin_args+=(--owner-id "$owner_id")
 [ "$start" = 0 ] || plugin_args+=(--start)
-bash "$PLUGIN_DIR/install.sh" "${plugin_args[@]}"
+plugin_args+=("${passthrough[@]}")
+# Plugin exit 3 = installed, but the owner must act (a root step); see its setup-final-check.ts.
+# Finish our own steps then, and hand the 3 back at the end. Any other failure stops here.
+plugin_rc=0
+bash "$PLUGIN_DIR/install.sh" "${plugin_args[@]}" || plugin_rc=$?
+[ "$plugin_rc" = 0 ] || [ "$plugin_rc" = 3 ] || exit "$plugin_rc"
+AGENT_KEYS_FILE="$KEYS_FILE" CAI_PREFIX="$PREFIX" "$BIN/voice-key-sync"
 
 # --- 5. AGENTS.md + backup ----------------------------------------------------------------
 mkdir -p "$workspace"
 replace_block "$workspace/AGENTS.md" "$MD_BEGIN" "$MD_END" "$(cat "$ROOT/templates/agents-overlay.md")"
 
-BIN="$PREFIX/bin"
-mkdir -p "$BIN"
+# Codex's own instructions file: /doctor wants it present and locked by root (chattr +i).
+[ -e "$CODEX_HOME/AGENTS.md" ] || printf '# Инструкции владельца для Codex\n' > "$CODEX_HOME/AGENTS.md"
+
 for f in lib.sh snapshot.sh secret-scan.py notify-owner.sh backup-github.sh; do
   install -m 755 "$KIT_DIR/server/bin/$f" "$BIN/$f"
 done
@@ -205,3 +227,11 @@ EOF
 } | crontab -
 
 say "готово. Ключи сервисов: agent-keys. Логи: $LOG_DIR"
+say "один раз от root (администратор сервера), если еще не сделано:"
+say "  1. строка sudo install, которую выше напечатал установщик плагина: защита команд агента."
+say "     Затем повтори ./install.sh --agent-name $agent_name --hooks, чтобы агент получил полный доступ."
+say "  2. sudo chattr +i $CODEX_HOME/AGENTS.md: защита инструкций, без нее /doctor предупреждает."
+if [ "$plugin_rc" = 3 ]; then
+  say "установка завершена, но нужен шаг от root: см. блок «ТРЕБУЕТСЯ ДЕЙСТВИЕ» выше."
+  exit 3
+fi

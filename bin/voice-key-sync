@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# voice-key-sync -- copy GROQ_API_KEY from keys.env into the Telegram plugin's own .env.
+# The plugin transcribes voice messages itself and reads the key only from its .env, while
+# the owner adds keys with agent-keys into keys.env. This keeps the two in step: the line is
+# added or replaced (the rest of the file is kept, mode stays 600), and a running bot is
+# restarted so it picks the key up. Nothing changes and nothing restarts when the key is the
+# same. A key missing from keys.env leaves the plugin file alone. The value is never printed.
+set -euo pipefail
+
+PREFIX="${CAI_PREFIX:-$HOME/.local/share/codex-agent-init}"
+KEYS_FILE="${AGENT_KEYS_FILE:-$HOME/.config/codex-agent-init/keys.env}"
+PLUGIN_ENV="$PREFIX/plugin/plugin/.env"
+NAME=GROQ_API_KEY
+KEY_RE="^$NAME=\"([^\"\$\`\\\\[:space:]]*)\"\$"
+
+say() { echo "[codex-agent-init] $*"; }
+
+[ -f "$PLUGIN_ENV" ] || exit 0   # plugin not installed yet: install.sh syncs after it
+chmod 600 "$PLUGIN_ENV"          # it holds the bot token too
+[ -f "$KEYS_FILE" ] || exit 0
+
+value=""
+while IFS= read -r line || [ -n "$line" ]; do
+  if [[ $line =~ $KEY_RE ]]; then value="${BASH_REMATCH[1]}"; fi
+done < "$KEYS_FILE"
+[ -n "$value" ] || exit 0
+
+want="$NAME=\"$value\""
+have=""
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in "$NAME="*) have="$line" ;; esac
+done < "$PLUGIN_ENV"
+[ "$have" != "$want" ] || exit 0
+
+tmp="$(mktemp "$PLUGIN_ENV.XXXXXX")"
+trap 'rm -f -- "$tmp"' EXIT
+chmod 600 "$tmp"
+rc=0; grep -v "^$NAME=" "$PLUGIN_ENV" > "$tmp" || rc=$?
+[ "$rc" -le 1 ] || { echo "[codex-agent-init] ОШИБКА: не прочитать настройки плагина" >&2; exit 1; }
+printf '%s\n' "$want" >> "$tmp"
+mv -f -- "$tmp" "$PLUGIN_ENV"
+say "ключ голосовых передан боту"
+
+service="$(sed -n 's/^KROT_CODEX_SERVICE_NAME=//p' "$PLUGIN_ENV" | tr -d '"' | tail -n1)"
+service="${service:-krotov-telegram.service}"
+if systemctl --user is-active --quiet "$service" 2> /dev/null; then
+  systemctl --user restart "$service" \
+    || { echo "[codex-agent-init] ОШИБКА: не перезапустить $service, перезапусти бота вручную" >&2; exit 1; }
+  say "бот перезапущен, голосовые заработают через минуту"
+else
+  say "бот сейчас не запущен: ключ подхватится при следующем старте"
+fi
