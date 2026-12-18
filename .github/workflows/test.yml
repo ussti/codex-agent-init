@@ -18,4 +18,4 @@ jobs:
       - name: install tests
         run: KIT_CHECKOUT="$RUNNER_TEMP/kit" bash tests/install.test.sh
       - name: shellcheck
-        run: shellcheck install.sh update.sh bin/kit-env tests/*.sh
+        run: shellcheck install.sh update.sh bin/kit-env bin/voice-key-sync tests/*.sh

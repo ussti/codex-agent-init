@@ -21,6 +21,14 @@ cat > "$FAKEBIN/codex" <<'EOF'
 #!/bin/sh
 [ "$1" = "--version" ] && echo "codex-cli ${FAKE_CODEX_VERSION:-0.180.0}"
 EOF
+# fake bun: the plugin installer needs it, ours only checks that it is there
+printf '#!/bin/sh\nexit 0\n' > "$FAKEBIN/bun"
+# fake systemctl: logs every call; is-active answers from $HOME/service-active
+cat > "$FAKEBIN/systemctl" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$HOME/systemctl-log"
+case "$*" in *is-active*) [ -f "$HOME/service-active" ] ;; *) exit 0 ;; esac
+EOF
 # fake crontab: -l prints the file, - replaces it
 cat > "$FAKEBIN/crontab" <<'EOF'
 #!/bin/sh
@@ -36,6 +44,8 @@ cat > "$PSRC/install.sh" <<'EOF'
 set -euo pipefail
 printf '%s\n' "$@" > "$HOME/plugin-args"
 ws=""; while (( $# )); do [ "$1" = --workspace ] && ws="$2"; shift; done
+d="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$d/plugin"
+[ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
 mkdir -p "$ws"; [ -e "$ws/AGENTS.md" ] || printf '# Профиль агента\n\nстартовый текст\n' > "$ws/AGENTS.md"
 EOF
 chmod +x "$PSRC/install.sh"
@@ -51,17 +61,21 @@ run_install() {
   env PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
     CAI_PLUGIN_REPO="$PSRC" CAI_PLUGIN_REF="$(git -C "$PSRC" rev-parse HEAD)" \
     CAI_KIT_REPO="$KIT_CHECKOUT" CAI_KIT_REF="$(git -C "$KIT_CHECKOUT" rev-parse HEAD)" \
-    "$@" bash "$ROOT/install.sh" --agent-name Test --token-file "$T/token" --owner-id 42
+    "$@" bash "$ROOT/install.sh" --agent-name Test --token-file "$T/token" --owner-id 42 "${EXTRA[@]}"
 }
+EXTRA=()
 
 rc=0; run_install > "$T/out1" 2>&1 || rc=$?
 [ "$rc" = 0 ] && pass "install exits 0" || { bad "install rc=$rc"; tail -20 "$T/out1"; }
+EXTRA=(--hooks --approval-mode never)
 rc=0; run_install > "$T/out2" 2>&1 || rc=$?
+EXTRA=()
 [ "$rc" = 0 ] && pass "rerun exits 0" || { bad "rerun rc=$rc"; tail -20 "$T/out2"; }
 
 args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
-case "$args" in *"--agent-name Test"*"--workspace $HOME/agent"*"--non-interactive --token-file $T/token"*"--owner-id 42"*)
+case "$args" in *"--agent-name Test"*"--workspace $HOME/agent"*"--non-interactive --token-file $T/token"*"--owner-id 42"*"--hooks --approval-mode never"*)
   pass "plugin installer got the flags" ;; *) bad "plugin args: $args" ;; esac
+grep -q 'chattr' "$T/out1" && pass "installer prints the root steps" || bad "no root steps hint"
 
 S="$HOME/.codex/skills"
 [ -f "$S/groq-voice/SKILL.md" ] && [ -f "$S/groq-voice/.codex-agent-init" ] \
@@ -84,8 +98,37 @@ printf 'GROQ_API_KEY="gsk_x"\n' > "$HOME/.config/codex-agent-init/keys.env"
 out="$(env -i PATH=/usr/bin:/bin HOME="$HOME" sh -c '. "$HOME/.profile" && printf %s "$GROQ_API_KEY"' 2>&1)"
 [ "$out" = "gsk_x" ] && pass "login profile loads keys" || bad "profile: $out"
 
+# voice: the plugin transcribes with GROQ_API_KEY from its own .env, synced from keys.env
+PENV="$HOME/.local/share/codex-agent-init/plugin/plugin/.env"
+SYNC="$HOME/.local/share/codex-agent-init/bin/voice-key-sync"
+sync_run() { env PATH="$FAKEBIN:/usr/bin:/bin" HOME="$HOME" "$SYNC"; }
+rm -f "$HOME/systemctl-log" "$HOME/service-active"
+rc=0; out="$(sync_run 2>&1)" || rc=$?
+[ "$rc" = 0 ] && grep -qx 'GROQ_API_KEY="gsk_x"' "$PENV" && grep -qx 'TELEGRAM_BOT_TOKEN=x' "$PENV" \
+  && pass "voice key synced into plugin .env" || bad "sync rc=$rc: $out"
+[ "$(stat -c %a "$PENV")" = 600 ] && pass "plugin .env stays 600" || bad "plugin .env mode"
+case "$out" in *gsk_x*) bad "sync printed the key" ;; *) pass "sync never prints the key" ;; esac
+grep -q restart "$HOME/systemctl-log" 2>/dev/null && bad "restarted a stopped service" \
+  || pass "stopped service not restarted"
+touch "$HOME/service-active"
+printf 'GROQ_API_KEY="gsk_y"\n' > "$HOME/.config/codex-agent-init/keys.env"
+sync_run > /dev/null 2>&1
+n="$(grep -c '^GROQ_API_KEY=' "$PENV" || true)"
+[ "$n" = 1 ] && grep -qx 'GROQ_API_KEY="gsk_y"' "$PENV" && pass "changed key replaced once" || bad "key lines: $n"
+grep -q 'restart krotov-telegram.service' "$HOME/systemctl-log" && pass "running service restarted" \
+  || bad "no restart: $(cat "$HOME/systemctl-log" 2>/dev/null)"
+rm -f "$HOME/systemctl-log"; sync_run > /dev/null 2>&1
+grep -q restart "$HOME/systemctl-log" 2>/dev/null && bad "restart without a change" || pass "no restart when unchanged"
+rm -f "$HOME/service-active"
+grep -q 'voice-key-sync' "$HOME/.local/bin/agent-keys" && pass "agent-keys syncs the voice key" \
+  || bad "agent-keys does not sync"
+
 A="$HOME/agent/AGENTS.md"
 grep -q 'стартовый текст' "$A" && pass "plugin starter text kept" || bad "starter text lost"
+for rule in 'текст ошибки' 'без согласия владельца' 'расшифровывает сам'; do
+  grep -q "$rule" "$A" && pass "overlay rule: $rule" || bad "overlay misses: $rule"
+done
+[ -f "$HOME/.codex/AGENTS.md" ] && pass "owner instructions file exists" || bad "no ~/.codex/AGENTS.md"
 n="$(grep -c 'codex-agent-init:begin' "$A" || true)"
 [ "$n" = 1 ] && pass "AGENTS.md overlay once" || bad "overlay blocks: $n"
 
@@ -114,5 +157,10 @@ args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
 
 rc=0; run_install FAKE_CODEX_VERSION=0.142.3 > "$T/out3" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q '0.177.1' "$T/out3" && pass "old codex refused" || bad "old codex rc=$rc"
+
+NOBUN="$T/nobun"; mkdir -p "$NOBUN"; cp "$FAKEBIN/codex" "$FAKEBIN/crontab" "$NOBUN/"
+rc=0; env PATH="$NOBUN:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
+  bash "$ROOT/install.sh" --agent-name Test > "$T/out5" 2>&1 || rc=$?
+[ "$rc" != 0 ] && grep -q 'bun' "$T/out5" && pass "missing bun refused" || bad "no bun rc=$rc"
 
 exit "$fail"
