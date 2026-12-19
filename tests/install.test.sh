@@ -20,6 +20,7 @@ FAKEBIN="$T/fakebin"; mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/codex" <<'EOF'
 #!/bin/sh
 [ "$1" = "--version" ] && echo "codex-cli ${FAKE_CODEX_VERSION:-0.180.0}"
+exit 0
 EOF
 # fake bun: the plugin installer needs it, ours only checks that it is there
 printf '#!/bin/sh\nexit 0\n' > "$FAKEBIN/bun"
@@ -27,7 +28,11 @@ printf '#!/bin/sh\nexit 0\n' > "$FAKEBIN/bun"
 cat > "$FAKEBIN/systemctl" <<'EOF'
 #!/bin/sh
 echo "$*" >> "$HOME/systemctl-log"
-case "$*" in *is-active*) [ -f "$HOME/service-active" ] ;; *) exit 0 ;; esac
+case "$*" in
+  *is-active*) [ -f "$HOME/service-active" ] ;;
+  *"restart krotov"*) [ -n "${FAKE_SERVICE_DEAD:-}" ] || touch "$HOME/service-active" ;;
+  *) exit 0 ;;
+esac
 EOF
 # fake crontab: -l prints the file, - replaces it
 cat > "$FAKEBIN/crontab" <<'EOF'
@@ -47,6 +52,12 @@ ws=""; while (( $# )); do [ "$1" = --workspace ] && ws="$2"; shift; done
 d="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$d/plugin"
 [ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
 mkdir -p "$ws"; [ -e "$ws/AGENTS.md" ] || printf '# Профиль агента\n\nстартовый текст\n' > "$ws/AGENTS.md"
+if [ "${FAKE_PLUGIN_RC3_ONCE:-0}" = 1 ] && [ ! -e "$HOME/rc3-done" ]; then
+  touch "$HOME/rc3-done"; FAKE_PLUGIN_RC=3
+fi
+if [ "${FAKE_PLUGIN_RC:-0}" = 3 ]; then
+  echo "!!! ACTION REQUIRED"; echo "  sudo install -D -o root -m 644 /tmp/x /etc/codex/x"
+fi
 exit "${FAKE_PLUGIN_RC:-0}"
 EOF
 chmod +x "$PSRC/install.sh"
@@ -54,6 +65,8 @@ git -C "$PSRC" init -q && git -C "$PSRC" add . \
   && git -C "$PSRC" -c user.name=t -c user.email=t@t commit -qm init
 
 printf 'bot-token\n' > "$T/token"; chmod 600 "$T/token"
+# fake agent-login: everything already logged in
+printf 'print("google   logged in")\nprint("github   logged in")\nprint("vercel   logged in")\n' > "$T/agent-login.py"
 
 # a skill dir the owner made by hand: must be moved aside, never deleted
 mkdir -p "$HOME/.codex/skills/gws"; echo mine > "$HOME/.codex/skills/gws/SKILL.md"
@@ -62,19 +75,26 @@ run_install() {
   env PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
     CAI_PLUGIN_REPO="$PSRC" CAI_PLUGIN_REF="$(git -C "$PSRC" rev-parse HEAD)" \
     CAI_KIT_REPO="$KIT_CHECKOUT" CAI_KIT_REF="$(git -C "$KIT_CHECKOUT" rev-parse HEAD)" \
-    "$@" bash "$ROOT/install.sh" --agent-name Test --token-file "$T/token" --owner-id 42 "${EXTRA[@]}"
+    CAI_TEST_SLEEP=0 CAI_TEST_AGENT_LOGIN="$T/agent-login.py" \
+    "$@" bash "$ROOT/install.sh" --non-interactive --agent-name Test --token-file "$T/token" --owner-id 123456789 "${EXTRA[@]}" < /dev/null
 }
 EXTRA=()
 
 rc=0; run_install > "$T/out1" 2>&1 || rc=$?
 [ "$rc" = 0 ] && pass "install exits 0" || { bad "install rc=$rc"; tail -20 "$T/out1"; }
+grep -q 'restart krotov-telegram.service' "$HOME/systemctl-log" && pass "service restarted at the end" \
+  || bad "no restart: $(cat "$HOME/systemctl-log" 2>/dev/null)"
+grep -q '^== Done. Agent .Test.' "$T/out1" && pass "done summary printed" || bad "no summary"
+python3 -c 'import re,sys; sys.exit(1 if re.search("[А-Яа-яЁё]", open(sys.argv[1]).read()) else 0)' "$T/out1" \
+  && pass "screen output is English" || { bad "Russian on screen"; grep '[А-Яа-я]' "$T/out1" | head -3; }
+n="$(wc -l < "$T/out1")"; [ "$n" -le 30 ] && pass "short output ($n lines)" || bad "output $n lines"
 EXTRA=(--hooks --approval-mode never)
 rc=0; run_install > "$T/out2" 2>&1 || rc=$?
 EXTRA=()
 [ "$rc" = 0 ] && pass "rerun exits 0" || { bad "rerun rc=$rc"; tail -20 "$T/out2"; }
 
 args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
-case "$args" in *"--agent-name Test"*"--workspace $HOME/agent"*"--non-interactive --token-file $T/token"*"--owner-id 42"*"--hooks --approval-mode never"*)
+case "$args" in *"--non-interactive --agent-name Test --workspace $HOME/agent"*"--token-file $T/token --owner-id 123456789 --hooks --approval-mode never"*)
   pass "plugin installer got the flags" ;; *) bad "plugin args: $args" ;; esac
 grep -q 'chattr' "$T/out1" && pass "installer prints the root steps" || bad "no root steps hint"
 
@@ -136,10 +156,10 @@ n="$(grep -c 'codex-agent-init:begin' "$A" || true)"
 n="$(grep -c 'snapshot.sh' "$HOME/.fake-crontab" 2>/dev/null || true)"
 [ "$n" = 1 ] && pass "snapshot cron line once" || bad "cron lines: $n"
 C="$HOME/.local/share/codex-agent-init/agent.conf"
-grep -qx "AGENT_HOME=$HOME/agent" "$C" 2>/dev/null && pass "agent.conf points at workspace" \
+grep -qx "AGENT_HOME=\"$HOME/agent\"" "$C" 2>/dev/null && pass "agent.conf points at workspace" \
   || bad "agent.conf wrong"
 
-grep -E 'WARN|ОШИБКА' "$T/out1" "$T/out2" && bad "installer warned" || pass "no warnings"
+grep -E 'WARN|ERROR' "$T/out1" "$T/out2" && bad "installer warned" || pass "no warnings"
 
 rc=0; env PATH="/usr/bin:/bin" HOME="$HOME" bash "$HOME/.local/share/codex-agent-init/bin/snapshot.sh" \
   > "$T/snap" 2>&1 || rc=$?
@@ -159,12 +179,35 @@ args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
 # plugin exit 3 = installed, but the owner must act (root step): finish our steps, keep rc 3
 rm -f "$HOME/.codex/AGENTS.md"
 rc=0; run_install FAKE_PLUGIN_RC=3 > "$T/out6" 2>&1 || rc=$?
-[ "$rc" = 3 ] && [ -e "$HOME/.codex/AGENTS.md" ] && grep -q 'chattr' "$T/out6" \
-  && pass "plugin rc 3: steps finished, rc 3 kept" || { bad "plugin rc3 rc=$rc"; tail -5 "$T/out6"; }
+[ "$rc" = 3 ] && [ -e "$HOME/.codex/AGENTS.md" ] \
+  && grep -q '^sudo install -D -o root -m 644 /tmp/x /etc/codex/x && sudo chattr +i ' "$T/out6" \
+  && pass "plugin rc 3: one root command, rc 3 kept" || { bad "plugin rc3 rc=$rc"; tail -12 "$T/out6"; }
+
+# interactive: answers from env, Enter after the root step reinstalls the hooks
+rm -f "$HOME/plugin-args" "$HOME/rc3-done"
+rc=0; env PATH="$FAKEBIN:/usr/local/bin:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
+  CAI_PLUGIN_REPO="$PSRC" CAI_PLUGIN_REF="$(git -C "$PSRC" rev-parse HEAD)" \
+  CAI_KIT_REPO="$KIT_CHECKOUT" CAI_KIT_REF="$(git -C "$KIT_CHECKOUT" rev-parse HEAD)" \
+  CAI_TEST_SLEEP=0 CAI_TEST_AGENT_LOGIN="$T/agent-login.py" FAKE_PLUGIN_RC3_ONCE=1 \
+  CAI_ROLE=r CAI_ROLE_DESCRIPTION=d CAI_CHARACTER=c CAI_OWNER_NAME=Kris CAI_OWNER_ADDRESS=Kris \
+  CAI_TZ=Asia/Makassar CAI_LANGUAGE=Russian \
+  bash "$ROOT/install.sh" --agent-name Test < /dev/null > "$T/out8" 2>&1 || rc=$?
+args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
+[ "$rc" = 0 ] && case "$args" in *--hooks*) true ;; *) false ;; esac && grep -q 'Root step' "$T/out8" \
+  && pass "interactive root step reinstalls hooks" || { bad "interactive rc=$rc args=$args"; tail -15 "$T/out8"; }
+grep -q 'google: already logged in' "$T/out8" && pass "logins checked" || bad "no logins step"
+grep -q 'Timezone: Asia/Makassar' "$HOME/agent/AGENTS.md" 2>/dev/null \
+  || grep -q "timezone: Asia/Makassar" "$HOME/agent/AGENTS.md" && pass "profile in AGENTS.md" || bad "no profile"
+grep -qx 'TZ="Asia/Makassar"' "$C" && pass "answers saved" || bad "answers not saved"
 rm -f "$HOME/.codex/AGENTS.md"
 rc=0; run_install FAKE_PLUGIN_RC=1 > "$T/out7" 2>&1 || rc=$?
 [ "$rc" = 1 ] && [ ! -e "$HOME/.codex/AGENTS.md" ] \
   && pass "plugin failure stops install" || bad "plugin rc1 rc=$rc"
+
+rm -f "$HOME/service-active"
+rc=0; run_install FAKE_SERVICE_DEAD=1 > "$T/out9" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q 'NOT running' "$T/out9" && pass "dead service fails the install" \
+  || { bad "dead service rc=$rc"; tail -5 "$T/out9"; }
 
 rc=0; run_install FAKE_CODEX_VERSION=0.142.3 > "$T/out3" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q '0.177.1' "$T/out3" && pass "old codex refused" || bad "old codex rc=$rc"
@@ -174,4 +217,5 @@ rc=0; env PATH="$NOBUN:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
   bash "$ROOT/install.sh" --agent-name Test > "$T/out5" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q 'bun' "$T/out5" && pass "missing bun refused" || bad "no bun rc=$rc"
 
+[ -z "${SHOW_OUT:-}" ] || { echo "--- out1"; cat "$T/out1"; echo "--- out6"; cat "$T/out6"; echo "--- out8"; cat "$T/out8"; }
 exit "$fail"
