@@ -388,7 +388,21 @@ fi
 
 # ---------------------------------------------------------------- plugin
 say "telegram plugin"
+# A run cut off mid-patch leaves staged edits that would block the reapply: drop tracked
+# edits only (the plugin's settings are ignored by its git, so they stay).
+[ ! -d "$PLUGIN_DIR/.git" ] || git -C "$PLUGIN_DIR" reset -q --hard >> "$LOG" 2>&1 || true
 checkout "$(pin PLUGIN_REPO)" "$(pin PLUGIN_REF)" "$PLUGIN_DIR"
+# Our small plugin patches (patches/plugin/*.patch), committed on top of the pin so the copy
+# stays clean for the plugin's own /doctor. A patch that no longer applies stops the install.
+for patch in "${CAI_PATCH_DIR:-$ROOT/patches/plugin}"/*.patch; do
+  [ -f "$patch" ] || continue
+  # --index stages exactly the patch's files: the plugin's settings (bot token) never get in
+  git -C "$PLUGIN_DIR" apply --index --check "$patch" >> "$LOG" 2>&1 \
+    || die "plugin patch $(basename "$patch") does not apply to $(pin PLUGIN_REF)"
+  git -C "$PLUGIN_DIR" apply --index "$patch"
+  git -C "$PLUGIN_DIR" -c user.name=codex-agent-init -c user.email=codex-agent-init@localhost \
+    -c commit.gpgsign=false commit -q --no-verify -m "codex-agent-init: $(basename "$patch" .patch)"
+done
 base_args=(--non-interactive --agent-name "$CAI_AGENT_NAME" --workspace "$workspace")
 [ "$start" = 0 ] || base_args+=(--start)
 plugin_args=("${base_args[@]}")
@@ -411,6 +425,35 @@ plugin_rc=0
 run_plugin "${plugin_args[@]}" || plugin_rc=$?
 cleanup; tmp_token=""
 AGENT_KEYS_FILE="$KEYS_FILE" CAI_PREFIX="$PREFIX" "$BIN/voice-key-sync" >> "$LOG" 2>&1
+
+# ---------------------------------------------------------------- bot commands + 👀
+# /onboard and /check as the plugin's custom commands (they join the «/» menu through
+# patches/plugin), rendered with this server's paths. Other files in the folder are the owner's.
+COMMANDS_DIR="$PREFIX/commands"
+mkdir -p "$COMMANDS_DIR"
+for tpl in "$ROOT"/templates/commands/*.md; do
+  text="$(cat "$tpl")"
+  text="${text//@WORKSPACE@/"$workspace"}"
+  text="${text//@COMMANDS_DIR@/"$COMMANDS_DIR"}"
+  text="${text//@KIT_WS@/"$KIT_WS"}"
+  text="${text//@KEYS_FILE@/"$KEYS_FILE"}"
+  text="${text//@CODEX_HOME@/"$CODEX_HOME"}"
+  text="${text//@SKILLS@/"${V1_SKILLS[*]}"}"
+  printf '%s\n' "$text" > "$COMMANDS_DIR/$(basename "$tpl")"
+done
+# set_plugin_env KEY VALUE: one KEY line in the plugin's settings, ours wins over its default.
+set_plugin_env() {
+  local tmp
+  [ -f "$PLUGIN_ENV" ] || return 0
+  tmp="$(mktemp "$PLUGIN_ENV.XXXXXX")"
+  { awk -v key="$1" '$0 !~ "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*="' "$PLUGIN_ENV" > "$tmp" \
+    && printf '%s="%s"\n' "$1" "$2" >> "$tmp" \
+    && chmod --reference="$PLUGIN_ENV" "$tmp" \
+    && mv -f -- "$tmp" "$PLUGIN_ENV"; } || { rm -f -- "$tmp"; die "could not update the plugin settings"; }
+}
+set_plugin_env KROT_CODEX_COMMANDS_DIR "$COMMANDS_DIR"
+set_plugin_env KROT_ACK_REACTION eyes  # 👀 on every owner message, as in tg-agent-init
+say "bot commands: /onboard /check, read reaction on"
 
 # ---------------------------------------------------------------- AGENTS.md + backup
 mkdir -p "$workspace"
