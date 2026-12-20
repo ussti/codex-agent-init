@@ -50,7 +50,7 @@ set -euo pipefail
 printf '%s\n' "$@" > "$HOME/plugin-args"
 ws=""; while (( $# )); do [ "$1" = --workspace ] && ws="$2"; shift; done
 d="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$d/plugin"
-[ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
+[ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\nKROT_ACK_REACTION=off\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
 mkdir -p "$ws"; [ -e "$ws/AGENTS.md" ] || printf '# Профиль агента\n\nстартовый текст\n' > "$ws/AGENTS.md"
 if [ "${FAKE_PLUGIN_RC3_ONCE:-0}" = 1 ] && [ ! -e "$HOME/rc3-done" ]; then
   touch "$HOME/rc3-done"; FAKE_PLUGIN_RC=3
@@ -63,6 +63,12 @@ EOF
 chmod +x "$PSRC/install.sh"
 git -C "$PSRC" init -q && git -C "$PSRC" add . \
   && git -C "$PSRC" -c user.name=t -c user.email=t@t commit -qm init
+
+# a fake plugin patch: install.sh must apply it and commit it on top of the pin
+PCLONE="$T/plugin-patchwork"; git clone -q "$PSRC" "$PCLONE"
+echo patched > "$PCLONE/patched.txt"; git -C "$PCLONE" add -N patched.txt
+export CAI_PATCH_DIR="$T/patches"; mkdir -p "$CAI_PATCH_DIR"
+git -C "$PCLONE" diff > "$CAI_PATCH_DIR/0001-fake.patch"
 
 printf 'bot-token\n' > "$T/token"; chmod 600 "$T/token"
 # fake agent-login: everything already logged in
@@ -144,6 +150,39 @@ rm -f "$HOME/service-active"
 grep -q 'voice-key-sync' "$HOME/.local/bin/agent-keys" && pass "agent-keys syncs the voice key" \
   || bad "agent-keys does not sync"
 
+# plugin patch committed, the copy stays clean for the plugin's /doctor
+PD="$HOME/.local/share/codex-agent-init/plugin"
+[ -f "$PD/patched.txt" ] && [ -z "$(git -C "$PD" status --porcelain --untracked-files=no)" ] \
+  && [ "$(git -C "$PD" log -1 --format=%s)" = "codex-agent-init: 0001-fake" ] \
+  && [ "$(git -C "$PD" rev-parse HEAD~1)" = "$(git -C "$PSRC" rev-parse HEAD)" ] \
+  && pass "plugin patch applied and committed on the pin" || bad "plugin patch: $(git -C "$PD" log --oneline -3)"
+git -C "$PD" ls-files --error-unmatch plugin/.env > /dev/null 2>&1 \
+  && bad "plugin settings committed" || pass "plugin settings never committed"
+# bot commands rendered with this server's paths, read reaction on, one line each
+CD="$HOME/.local/share/codex-agent-init/commands"
+for f in onboard check; do
+  [ -f "$CD/$f.md" ] && grep -q '^description: ' "$CD/$f.md" && pass "command /$f rendered" || bad "no /$f"
+done
+grep -l '@[A-Z_]*@' "$CD"/*.md && bad "placeholders left" || pass "no placeholders left"
+grep -q "$HOME/agent/AGENTS.md" "$CD/onboard.md" && pass "/onboard points at the workspace" || bad "/onboard path"
+grep -q 'groq-voice' "$CD/check.md" && pass "/check lists the skills" || bad "/check skills"
+# the round-trip /check keeps must really work in the kit workspace
+KWS="$HOME/.local/share/codex-agent-init/kit-ws"
+out="$(env PATH="$FAKEBIN:/usr/bin:/bin" HOME="$HOME" AGENT_WS="$KWS" python3 "$KWS/kit/bin/agent-selfcheck" --json 2>/dev/null || true)"
+printf '%s' "$out" | python3 -c 'import json,sys; r=[c for c in json.load(sys.stdin) if c["name"]=="quick-reminders round-trip"]; sys.exit(0 if r and r[0]["status"]=="works" else 1)' \
+  && pass "/check reminders round-trip works" || bad "reminders round-trip: $(printf '%s' "$out" | grep -o '"quick-reminders round-trip"[^}]*' | head -1)"
+for kv in "KROT_ACK_REACTION=\"eyes\"" "KROT_CODEX_COMMANDS_DIR=\"$CD\""; do
+  k="${kv%%=*}"; n="$(grep -c "^$k=" "$PENV" || true)"
+  [ "$n" = 1 ] && grep -qx "$kv" "$PENV" && pass "plugin env $k set once" || bad "plugin env $k lines: $n"
+done
+
+# a run cut off between apply and commit: the next run must recover by itself
+git -C "$PD" -c advice.detachedHead=false checkout -q --detach "$(git -C "$PSRC" rev-parse HEAD)"
+git -C "$PD" apply --index "$CAI_PATCH_DIR/0001-fake.patch"
+rc=0; run_install > "$T/out10" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ "$(git -C "$PD" log -1 --format=%s)" = "codex-agent-init: 0001-fake" ] \
+  && pass "half-applied patch recovered on rerun" || { bad "recover rc=$rc"; tail -5 "$T/out10"; }
+
 A="$HOME/agent/AGENTS.md"
 grep -q 'стартовый текст' "$A" && pass "plugin starter text kept" || bad "starter text lost"
 for rule in 'текст ошибки' 'без согласия владельца' 'расшифровывает сам'; do
@@ -216,6 +255,14 @@ NOBUN="$T/nobun"; mkdir -p "$NOBUN"; cp "$FAKEBIN/codex" "$FAKEBIN/crontab" "$NO
 rc=0; env PATH="$NOBUN:/usr/bin:/bin" HOME="$HOME" KIT_SKIP_DEPS=1 \
   bash "$ROOT/install.sh" --agent-name Test > "$T/out5" 2>&1 || rc=$?
 [ "$rc" != 0 ] && grep -q 'bun' "$T/out5" && pass "missing bun refused" || bad "no bun rc=$rc"
+
+# the real patches apply to the pinned plugin (needs a plugin checkout with history)
+if [ -n "${PLUGIN_CHECKOUT:-}" ]; then
+  ref="$(sed -n 's/^PLUGIN_REF=//p' "$ROOT/versions.env" | tr -d '"')"
+  git clone -q "$PLUGIN_CHECKOUT" "$T/real-plugin" && git -C "$T/real-plugin" checkout -q --detach "$ref"
+  ok=1; for p in "$ROOT"/patches/plugin/*.patch; do git -C "$T/real-plugin" apply --check "$p" || ok=0; done
+  [ "$ok" = 1 ] && pass "real patches apply to PLUGIN_REF" || bad "real patch does not apply"
+fi
 
 [ -z "${SHOW_OUT:-}" ] || { echo "--- out1"; cat "$T/out1"; echo "--- out6"; cat "$T/out6"; echo "--- out8"; cat "$T/out8"; }
 exit "$fail"

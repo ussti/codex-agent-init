@@ -131,12 +131,14 @@ run_logged() {
 # Validators: print the problem and fail, stay silent on a good value. Values go into
 # KEY="value" files: no expansion characters.
 plain_problem() {
+  # shellcheck disable=SC1003 # a single backslash in a single-quoted pattern
   case "$1" in
     *'"'*|*'$'*|*'`'*|*'\'*) echo "must not contain \" \$ \` or \\"; return 1 ;;
     *$'\n'*|*$'\r'*) echo "must be one line"; return 1 ;;
   esac
 }
 valid_plain() { local err; err="$(plain_problem "$1")" || { echo "the answer $err"; return 1; }; }
+# shellcheck disable=SC2329 # called through ask
 valid_agent_name() {
   [ -n "${1//[[:space:]]/}" ] && [ "${#1}" -le 64 ] || { echo "agent name: 1-64 characters"; return 1; }
   valid_plain "$1"
@@ -145,6 +147,7 @@ valid_owner_id() {
   [[ "$1" =~ ^[1-9][0-9]{4,14}$ ]] || { echo "owner ID must be a positive number"; return 1; }
 }
 # On a rerun the plugin keeps its owner: an empty answer is fine there.
+# shellcheck disable=SC2329 # called through ask
 valid_owner_id_or_kept() {
   [ -z "$1" ] && [ -e "$PLUGIN_ENV" ] && return 0
   valid_owner_id "$1"
@@ -388,7 +391,21 @@ fi
 
 # ---------------------------------------------------------------- plugin
 say "telegram plugin"
+# A run cut off mid-patch leaves staged edits that would block the reapply: drop tracked
+# edits only (the plugin's settings are ignored by its git, so they stay).
+[ ! -d "$PLUGIN_DIR/.git" ] || git -C "$PLUGIN_DIR" reset -q --hard >> "$LOG" 2>&1 || true
 checkout "$(pin PLUGIN_REPO)" "$(pin PLUGIN_REF)" "$PLUGIN_DIR"
+# Our small plugin patches (patches/plugin/*.patch), committed on top of the pin so the copy
+# stays clean for the plugin's own /doctor. A patch that no longer applies stops the install.
+for patch in "${CAI_PATCH_DIR:-$ROOT/patches/plugin}"/*.patch; do
+  [ -f "$patch" ] || continue
+  # --index stages exactly the patch's files: the plugin's settings (bot token) never get in
+  git -C "$PLUGIN_DIR" apply --index --check "$patch" >> "$LOG" 2>&1 \
+    || die "plugin patch $(basename "$patch") does not apply to $(pin PLUGIN_REF)"
+  git -C "$PLUGIN_DIR" apply --index "$patch"
+  git -C "$PLUGIN_DIR" -c user.name=codex-agent-init -c user.email=codex-agent-init@localhost \
+    -c commit.gpgsign=false commit -q --no-verify -m "codex-agent-init: $(basename "$patch" .patch)"
+done
 base_args=(--non-interactive --agent-name "$CAI_AGENT_NAME" --workspace "$workspace")
 [ "$start" = 0 ] || base_args+=(--start)
 plugin_args=("${base_args[@]}")
@@ -411,6 +428,35 @@ plugin_rc=0
 run_plugin "${plugin_args[@]}" || plugin_rc=$?
 cleanup; tmp_token=""
 AGENT_KEYS_FILE="$KEYS_FILE" CAI_PREFIX="$PREFIX" "$BIN/voice-key-sync" >> "$LOG" 2>&1
+
+# ---------------------------------------------------------------- bot commands + 👀
+# /onboard and /check as the plugin's custom commands (they join the «/» menu through
+# patches/plugin), rendered with this server's paths. Other files in the folder are the owner's.
+COMMANDS_DIR="$PREFIX/commands"
+mkdir -p "$COMMANDS_DIR"
+for tpl in "$ROOT"/templates/commands/*.md; do
+  text="$(cat "$tpl")"
+  text="${text//@WORKSPACE@/"$workspace"}"
+  text="${text//@COMMANDS_DIR@/"$COMMANDS_DIR"}"
+  text="${text//@KIT_WS@/"$KIT_WS"}"
+  text="${text//@KEYS_FILE@/"$KEYS_FILE"}"
+  text="${text//@CODEX_HOME@/"$CODEX_HOME"}"
+  text="${text//@SKILLS@/"${V1_SKILLS[*]}"}"
+  printf '%s\n' "$text" > "$COMMANDS_DIR/$(basename "$tpl")"
+done
+# set_plugin_env KEY VALUE: one KEY line in the plugin's settings, ours wins over its default.
+set_plugin_env() {
+  local tmp
+  [ -f "$PLUGIN_ENV" ] || return 0
+  tmp="$(mktemp "$PLUGIN_ENV.XXXXXX")"
+  { awk -v key="$1" '$0 !~ "^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*="' "$PLUGIN_ENV" > "$tmp" \
+    && printf '%s="%s"\n' "$1" "$2" >> "$tmp" \
+    && chmod --reference="$PLUGIN_ENV" "$tmp" \
+    && mv -f -- "$tmp" "$PLUGIN_ENV"; } || { rm -f -- "$tmp"; die "could not update the plugin settings"; }
+}
+set_plugin_env KROT_CODEX_COMMANDS_DIR "$COMMANDS_DIR"
+set_plugin_env KROT_ACK_REACTION eyes  # 👀 on every owner message, as in tg-agent-init
+say "bot commands: /onboard /check, read reaction on"
 
 # ---------------------------------------------------------------- AGENTS.md + backup
 mkdir -p "$workspace"
@@ -504,8 +550,8 @@ if [ "$NONINTERACTIVE" != 1 ]; then
     read -r -p "Back up the agent to a private GitHub repo every hour? [Y/n] " yn || yn=n
     case "$yn" in
       n|N) say "backup: later: $BIN/backup-github.sh setup" ;;
-      *) bash "$BIN/backup-github.sh" setup >> "$LOG" 2>&1 && say "backup: on" \
-           || say "backup: not set up, see $LOG; later: $BIN/backup-github.sh setup" ;;
+      *) if bash "$BIN/backup-github.sh" setup >> "$LOG" 2>&1; then say "backup: on"
+         else say "backup: not set up, see $LOG; later: $BIN/backup-github.sh setup"; fi ;;
     esac
   fi
 fi

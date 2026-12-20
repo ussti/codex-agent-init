@@ -1,0 +1,132 @@
+diff --git a/plugin/src/codex/legacy-command.ts b/plugin/src/codex/legacy-command.ts
+index 0447b4a..5540387 100644
+--- a/plugin/src/codex/legacy-command.ts
++++ b/plugin/src/codex/legacy-command.ts
+@@ -1,4 +1,4 @@
+-import { readFileSync, realpathSync, statSync } from 'node:fs'
++import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+ import { isAbsolute, join, relative, sep } from 'node:path'
+ 
+ export function legacyCommand(directory: string, name: string, args: string): string | undefined {
+@@ -19,3 +19,44 @@ export function legacyCommand(directory: string, name: string, args: string): st
+     throw error
+   }
+ }
++
++export interface LegacyMenuSpec { command: string; description: string }
++
++/**
++ * Menu entries for the custom commands in KROT_CODEX_COMMANDS_DIR: each top-level `<name>.md`
++ * whose frontmatter has a `description:` line. A file without one still works when typed,
++ * it just stays out of the «/» menu. Read once at start; a broken folder gives no entries.
++ */
++export function legacyCommandSpecs(directory: string | undefined): LegacyMenuSpec[] {
++  if (!directory || !isAbsolute(directory)) return []
++  let files: string[]
++  try {
++    files = readdirSync(directory).sort()
++  } catch {
++    return []
++  }
++  const specs: LegacyMenuSpec[] = []
++  for (const file of files) {
++    const name = /^([a-z0-9_]{1,32})\.md$/u.exec(file)?.[1]
++    if (!name) continue
++    try {
++      const path = join(directory, file)
++      const stat = statSync(path)
++      if (!stat.isFile() || stat.size > 16_000) continue
++      const front = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/u.exec(readFileSync(path, 'utf8'))?.[1] ?? ''
++      const description = /^description:[ \t]*(.+)$/mu.exec(front)?.[1]?.trim().replace(/^(["'])(.*)\1$/u, '$2')
++      if (description) specs.push({ command: name, description: description.slice(0, 256) })
++    } catch {
++      // one broken file (dangling link, no read access) drops only itself
++    }
++  }
++  return specs
++}
++
++/** Adds the custom commands to /help and the menu, after the built-in ones; a built-in name wins. */
++export function withLegacyMenu<T extends { help: readonly LegacyMenuSpec[]; menu: LegacyMenuSpec[]; accepts: (name: string) => boolean }>(
++  set: T, custom: readonly LegacyMenuSpec[],
++): T {
++  const extra = custom.filter(spec => !set.accepts(spec.command))
++  return { ...set, help: [...set.help, ...extra], menu: [...set.menu, ...extra] }
++}
+diff --git a/plugin/src/codex/server.ts b/plugin/src/codex/server.ts
+index a7a6b2b..b8c2201 100644
+--- a/plugin/src/codex/server.ts
++++ b/plugin/src/codex/server.ts
+@@ -98,7 +98,7 @@ import { createBrainSummarizer, listCodexModels, structuredRequest } from './bra
+ import { bridgeScope, resolveBrainHome } from '../../../codex-brain/src/store/paths.js'
+ import type { MemoryReply, TurnOutcome, TurnTicket } from '../../../codex-brain/src/contract.js'
+ import { requestStructured, reviewLearning } from './learning-review.js'
+-import { legacyCommand } from './legacy-command.js'
++import { legacyCommand, legacyCommandSpecs, withLegacyMenu } from './legacy-command.js'
+ import { errorDetail, ErrorJournal, errorLogDays } from './error-log.js'
+ import { RenderEyes, shownSent, type RenderView } from './render-eyes.js'
+ import { isRenderPreviewTool, renderPreview } from './render-preview.js'
+@@ -1149,7 +1149,10 @@ async function main(): Promise<void> {
+       { command: 'users', description: 'доступ: list | add | remove | role | invite' },
+       { command: 'chats', description: 'группы: список | remove <id>' },
+     ] : []
+-    const buildCommands = () => codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, accessCommands, brain.enabled)
++    // Custom commands (KROT_CODEX_COMMANDS_DIR) with a description join /help and the menu.
++    const legacyMenu = legacyCommandSpecs(process.env.KROT_CODEX_COMMANDS_DIR)
++    const buildCommands = () => withLegacyMenu(
++      codexCommandSet(config, !!learning, process.env.KROT_MENU_COMMANDS, log, accessCommands, brain.enabled), legacyMenu)
+     let commands = buildCommands()
+     // Account limits for the HUD: cached for a minute and refreshed in the
+     // background, so a slow or failing read never delays or breaks the HUD.
+diff --git a/plugin/tests/codex/legacy-menu.test.ts b/plugin/tests/codex/legacy-menu.test.ts
+new file mode 100644
+index 0000000..d3b0a93
+--- /dev/null
++++ b/plugin/tests/codex/legacy-menu.test.ts
+@@ -0,0 +1,46 @@
++import { expect, test } from 'bun:test'
++import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { legacyCommandSpecs, withLegacyMenu } from '../../src/codex/legacy-command.js'
++
++function folder(files: Record<string, string>): string {
++  const dir = mkdtempSync(join(tmpdir(), 'legacy-menu-'))
++  for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body)
++  return dir
++}
++
++test('custom commands with a description become menu entries, sorted by name', () => {
++  const dir = folder({
++    'onboard.md': '---\ndescription: настроить агента под себя\n---\nBody',
++    'check.md': '---\ndescription: "проверить, что всё работает"\n---\nBody',
++    'quiet.md': '---\nname: quiet\n---\nNo description, stays out of the menu',
++    'plain.md': 'No frontmatter at all',
++    'Bad-Name.md': '---\ndescription: x\n---\n',
++    'notes.txt': '---\ndescription: x\n---\n',
++  })
++  mkdirSync(join(dir, 'sub.md'))
++  symlinkSync(join(dir, 'missing-target'), join(dir, 'broken.md'))
++  expect(legacyCommandSpecs(dir)).toEqual([
++    { command: 'check', description: 'проверить, что всё работает' },
++    { command: 'onboard', description: 'настроить агента под себя' },
++  ])
++})
++
++test('no folder, a relative path or a missing folder give no entries', () => {
++  expect(legacyCommandSpecs(undefined)).toEqual([])
++  expect(legacyCommandSpecs('commands')).toEqual([])
++  expect(legacyCommandSpecs(join(tmpdir(), 'legacy-menu-missing-xyz'))).toEqual([])
++})
++
++test('custom entries go after the built-in ones and never replace a built-in name', () => {
++  const set = {
++    help: [{ command: 'help', description: 'built-in help' }],
++    menu: [{ command: 'help', description: 'built-in help' }],
++    accepts: (name: string) => name === 'help',
++  }
++  const out = withLegacyMenu(set, [{ command: 'help', description: 'custom' }, { command: 'check', description: 'c' }])
++  expect(out.menu.map(spec => spec.command)).toEqual(['help', 'check'])
++  expect(out.help.map(spec => spec.description)).toEqual(['built-in help', 'c'])
++  expect(out.accepts('check')).toBe(false)
++})
