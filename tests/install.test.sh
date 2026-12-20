@@ -200,6 +200,43 @@ grep -qx "AGENT_HOME=\"$HOME/agent\"" "$C" 2>/dev/null && pass "agent.conf point
 
 grep -E 'WARN|ERROR' "$T/out1" "$T/out2" && bad "installer warned" || pass "no warnings"
 
+# owner's Telegram account: unattended runs never ask; the wrapper registers the server in
+# config.toml next to the owner's own settings and removes it again, no network needed
+grep -q 'telegram account:' "$T/out1" && bad "unattended run asked about Telegram" \
+  || pass "unattended run skips the Telegram question"
+grep -q 'Личный аккаунт Telegram владельца' "$A" && pass "overlay rule: Telegram account" \
+  || bad "overlay misses the Telegram rule"
+TGW="$HOME/.local/bin/agent-telegram"
+CFG="$HOME/.codex/config.toml"
+tg() { env PATH="/usr/bin:/bin" HOME="$HOME" "$TGW" "$@"; }
+[ -x "$TGW" ] && grep -q -- '--runtime codex' "$TGW" && grep -q -- "--secrets-dir \"$HOME/.config/codex-agent-init\"" "$TGW" \
+  && pass "agent-telegram wrapper written" || bad "agent-telegram wrapper"
+rc=0; out="$(tg status 2>&1)" || rc=$?
+[ "$rc" = 1 ] && grep -q 'account:  not connected' <<< "$out" && grep -q 'not registered (codex)' <<< "$out" \
+  && pass "agent-telegram status: not connected" || bad "status rc=$rc: $out"
+had_cfg=0; [ ! -e "$CFG" ] || { had_cfg=1; cp -p "$CFG" "$T/config.before"; }
+printf '\n# owner line\nmodel_reasoning_effort = "high"\n' >> "$CFG"
+TGS="$HOME/.config/codex-agent-init/telegram.env"
+( umask 077; printf 'TELEGRAM_API_ID="12345"\nTELEGRAM_API_HASH="%s"\nTELEGRAM_SESSION_STRING="%s"\n' \
+  "0123456789abcdef0123456789abcdef" "1BVtAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==" > "$TGS" )
+rc=0; out="$(tg register 2>&1)" || rc=$?
+[ "$rc" = 0 ] && python3 - "$CFG" "$KWS/kit/bin/agent-telegram" <<'PY' && pass "register writes [mcp_servers.telegram]" || bad "register rc=$rc: $out"
+import sys, tomllib
+cfg = tomllib.load(open(sys.argv[1], "rb"))
+s = cfg["mcp_servers"]["telegram"]
+assert cfg["model_reasoning_effort"] == "high", "owner setting lost"
+assert s["args"][:2] == [sys.argv[2], "run"], s["args"]
+assert s["default_tools_approval_mode"] == "writes"
+assert s["tools"]["mark_as_read"]["approval_mode"] == "approve"
+assert "1BVtAAAA" not in open(sys.argv[1]).read(), "session in config.toml"
+PY
+case "$out" in *AAAAAAAAAA*) bad "register printed the session" ;; *) pass "register never prints the session" ;; esac
+rc=0; out="$(tg remove 2>&1)" || rc=$?
+[ "$rc" = 0 ] && [ ! -e "$TGS" ] && ! grep -q 'mcp_servers.telegram' "$CFG" \
+  && grep -q 'model_reasoning_effort = "high"' "$CFG" \
+  && pass "remove deletes the session and the server, keeps the rest" || bad "remove rc=$rc: $out"
+if [ "$had_cfg" = 1 ]; then cp -p "$T/config.before" "$CFG"; else rm -f "$CFG"; fi
+
 rc=0; env PATH="/usr/bin:/bin" HOME="$HOME" bash "$HOME/.local/share/codex-agent-init/bin/snapshot.sh" \
   > "$T/snap" 2>&1 || rc=$?
 git -C "$HOME/agent" rev-parse -q --verify refs/heads/auto-snapshots > /dev/null \
@@ -235,6 +272,8 @@ args="$(tr '\n' ' ' < "$HOME/plugin-args" 2>/dev/null || true)"
 [ "$rc" = 0 ] && case "$args" in *--hooks*) true ;; *) false ;; esac && grep -q 'Root step' "$T/out8" \
   && pass "interactive root step reinstalls hooks" || { bad "interactive rc=$rc args=$args"; tail -15 "$T/out8"; }
 grep -q 'google: already logged in' "$T/out8" && pass "logins checked" || bad "no logins step"
+grep -q 'telegram account: later: agent-telegram setup' "$T/out8" \
+  && pass "Telegram account question defaults to No" || bad "no Telegram account question"
 grep -q 'Timezone: Asia/Makassar' "$HOME/agent/AGENTS.md" 2>/dev/null \
   || grep -q "timezone: Asia/Makassar" "$HOME/agent/AGENTS.md" && pass "profile in AGENTS.md" || bad "no profile"
 grep -qx 'TZ="Asia/Makassar"' "$C" && pass "answers saved" || bad "answers not saved"

@@ -353,6 +353,13 @@ cat > "$LOCAL_BIN/agent-login" <<EOF
 exec python3 "$KIT_WS/kit/bin/agent-login" "\$@"
 EOF
 chmod 755 "$LOCAL_BIN/agent-login"
+cat > "$LOCAL_BIN/agent-telegram" <<EOF
+#!/bin/sh
+# The owner's own Telegram account for the agent: setup | status | remove. Written by codex-agent-init.
+exec python3 "$KIT_WS/kit/bin/agent-telegram" "\$@" --runtime codex --codex-home "$CODEX_HOME" \\
+  --secrets-dir "$CONF_DIR" --restart-hint "systemctl --user restart $UNIT"
+EOF
+chmod 755 "$LOCAL_BIN/agent-telegram"
 
 # replace_block FILE BEGIN END TEXT: put TEXT between the BEGIN/END marker lines in FILE,
 # once, keeping the rest. Markers must be comments in the file's own syntax.
@@ -554,6 +561,12 @@ if [ "$NONINTERACTIVE" != 1 ]; then
          else say "backup: not set up, see $LOG; later: $BIN/backup-github.sh setup"; fi ;;
     esac
   fi
+  AGENT_TELEGRAM="${CAI_TEST_AGENT_TELEGRAM:-$LOCAL_BIN/agent-telegram}"
+  read -r -p "Connect your personal Telegram account to the agent (it can read and send messages as you)? [y/N] " yn || yn=n
+  case "$yn" in
+    y|Y) "$AGENT_TELEGRAM" setup || say "telegram account: not finished; later: agent-telegram setup" ;;
+    *) say "telegram account: later: agent-telegram setup" ;;
+  esac
 fi
 
 # ---------------------------------------------------------------- restart + check
@@ -580,5 +593,6 @@ echo "  service:    $service"
 echo "  check:      $doctor"
 echo "  add keys:   agent-keys setup"
 echo "  logins:     agent-login google | github | vercel | status"
+echo "  telegram:   agent-telegram setup | status | remove   (your own account, optional)"
 echo "  next:       write /help to the bot"
 exit "$plugin_rc"
