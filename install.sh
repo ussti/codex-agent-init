@@ -131,12 +131,14 @@ run_logged() {
 # Validators: print the problem and fail, stay silent on a good value. Values go into
 # KEY="value" files: no expansion characters.
 plain_problem() {
+  # shellcheck disable=SC1003 # a single backslash in a single-quoted pattern
   case "$1" in
     *'"'*|*'$'*|*'`'*|*'\'*) echo "must not contain \" \$ \` or \\"; return 1 ;;
     *$'\n'*|*$'\r'*) echo "must be one line"; return 1 ;;
   esac
 }
 valid_plain() { local err; err="$(plain_problem "$1")" || { echo "the answer $err"; return 1; }; }
+# shellcheck disable=SC2329 # called through ask
 valid_agent_name() {
   [ -n "${1//[[:space:]]/}" ] && [ "${#1}" -le 64 ] || { echo "agent name: 1-64 characters"; return 1; }
   valid_plain "$1"
@@ -145,6 +147,7 @@ valid_owner_id() {
   [[ "$1" =~ ^[1-9][0-9]{4,14}$ ]] || { echo "owner ID must be a positive number"; return 1; }
 }
 # On a rerun the plugin keeps its owner: an empty answer is fine there.
+# shellcheck disable=SC2329 # called through ask
 valid_owner_id_or_kept() {
   [ -z "$1" ] && [ -e "$PLUGIN_ENV" ] && return 0
   valid_owner_id "$1"
@@ -547,8 +550,8 @@ if [ "$NONINTERACTIVE" != 1 ]; then
     read -r -p "Back up the agent to a private GitHub repo every hour? [Y/n] " yn || yn=n
     case "$yn" in
       n|N) say "backup: later: $BIN/backup-github.sh setup" ;;
-      *) bash "$BIN/backup-github.sh" setup >> "$LOG" 2>&1 && say "backup: on" \
-           || say "backup: not set up, see $LOG; later: $BIN/backup-github.sh setup" ;;
+      *) if bash "$BIN/backup-github.sh" setup >> "$LOG" 2>&1; then say "backup: on"
+         else say "backup: not set up, see $LOG; later: $BIN/backup-github.sh setup"; fi ;;
     esac
   fi
 fi
