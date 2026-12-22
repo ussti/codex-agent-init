@@ -15,6 +15,15 @@
 set -euo pipefail
 umask 077
 
+# `su - user` starts no login session, so XDG_RUNTIME_DIR is unset and every
+# `systemctl --user` call fails with "Failed to connect to bus". The user's systemd
+# still runs (linger), so point the variable at its runtime folder when that exists.
+RUNTIME_BASE="${CAI_RUNTIME_BASE:-/run/user}"
+if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$RUNTIME_BASE/$(id -u)" ]; then
+  XDG_RUNTIME_DIR="$RUNTIME_BASE/$(id -u)"
+  export XDG_RUNTIME_DIR
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${CAI_PREFIX:-$HOME/.local/share/codex-agent-init}"
 CONF_DIR="$HOME/.config/codex-agent-init"
