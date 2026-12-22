@@ -191,6 +191,57 @@ done
 [ -f "$HOME/.codex/AGENTS.md" ] && pass "owner instructions file exists" || bad "no ~/.codex/AGENTS.md"
 n="$(grep -c 'codex-agent-init:begin' "$A" || true)"
 [ "$n" = 1 ] && pass "AGENTS.md overlay once" || bad "overlay blocks: $n"
+grep -qx '## Основной диалог: диспетчер' "$A" && pass "dispatcher section in AGENTS.md" || bad "no dispatcher section"
+CFG="$HOME/.codex/config.toml"
+n="$(grep -c '^features\.multi_agent_v2\.enabled = true' "$CFG" 2>/dev/null || true)"
+[ "$n" = 1 ] && pass "subagents setting once after rerun" || bad "multi_agent_v2 enabled lines: $n"
+grep -q '^features\.multi_agent_v2\.multi_agent_mode_hint_text = """' "$CFG" && pass "subagent hint text set" || bad "no hint text"
+python3 -c 'import sys,tomllib; t=tomllib.load(open(sys.argv[1],"rb")); sys.exit(0 if t["features"]["multi_agent_v2"]["enabled"] is True else 1)' "$CFG" \
+  && pass "config.toml parses, subagents enabled" || bad "config.toml broken"
+cp "$CFG" "$T/config.saved"
+# a bare `multi_agent_v2 = true` in [features] is replaced; other settings in the file stay
+printf 'model = "x"\n\n[features]\ngoals = true\nmulti_agent_v2 = true\n\n[tui]\nfoo = 1\n' > "$CFG"
+rc=0; run_install > "$T/out11" 2>&1 || rc=$?
+python3 -c 'import sys,tomllib; t=tomllib.load(open(sys.argv[1],"rb")); f=t["features"]; sys.exit(0 if f["goals"] and f["multi_agent_v2"]["enabled"] is True and t["model"]=="x" and t["tui"]["foo"]==1 else 1)' "$CFG" \
+  && [ "$rc" = 0 ] && pass "bare multi_agent_v2 line replaced by the table" || { bad "bare line rc=$rc"; cat "$CFG"; }
+# the owner's own choice is kept as it is
+printf '[features]\nmulti_agent_v2 = false\n' > "$CFG"
+rc=0; run_install > "$T/out12" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$CFG")" = "$(printf '[features]\nmulti_agent_v2 = false')" ] \
+  && grep -q 'off by your multi_agent_v2 setting' "$T/out12" && ! grep -q 'Основной диалог: диспетчер' "$A" && pass "owner's multi_agent_v2 = false kept, no dispatcher rule" || { bad "false not kept rc=$rc"; cat "$CFG"; }
+# back to the installed state for the steps below
+cp "$T/config.saved" "$CFG"; run_install > "$T/out13" 2>&1 || bad "reinstall after config cases failed"
+# the helper on its own: odd but valid files are migrated or left byte-for-byte as they were
+ES() { python3 "$ROOT/lib/enable-subagents.py" "$1" "$ROOT/templates/multi-agent.toml"; }
+EC="$T/es"; mkdir -p "$EC"
+v2on() { python3 -c 'import sys,tomllib; t=tomllib.load(open(sys.argv[1],"rb")); sys.exit(0 if t["features"]["multi_agent_v2"]["enabled"] is True else 1)' "$1"; }
+printf 'features.multi_agent_v2 = true\r\nmodel = "x"\r\n' > "$EC/dotted"
+rc=0; ES "$EC/dotted" || rc=$?
+[ "$rc" = 0 ] && v2on "$EC/dotted" && grep -q '^model = "x"' "$EC/dotted" && pass "helper: dotted CRLF line migrated" || bad "dotted rc=$rc"
+printf 'note = """\nmulti_agent_v2 = true\n"""\n[features]\nmulti_agent_v2 = true\n' > "$EC/ml"
+rc=0; ES "$EC/ml" || rc=$?
+python3 -c 'import sys,tomllib; t=tomllib.load(open(sys.argv[1],"rb")); sys.exit(0 if "multi_agent_v2 = true" in t["note"] else 1)' "$EC/ml" \
+  && [ "$rc" = 0 ] && v2on "$EC/ml" && pass "helper: multiline string untouched" || { bad "multiline rc=$rc"; cat "$EC/ml"; }
+for case in 'features = { goals = true }' 'model = ' $'[features.multi_agent_v2]\nenabled = false'; do
+  printf '%s\n' "$case" > "$EC/keep"; cp "$EC/keep" "$EC/keep.orig"
+  rc=0; ES "$EC/keep" || rc=$?
+  { [ "$rc" = 3 ] || [ "$rc" = 5 ]; } && cmp -s "$EC/keep" "$EC/keep.orig" \
+    && pass "helper: left as is ($rc): ${case%%$'\n'*}" || bad "helper changed: $case (rc=$rc)"
+done
+printf 'model = "x"\n' > "$EC/target"; chmod 640 "$EC/target"; ln -s target "$EC/link"
+rc=0; ES "$EC/link" || rc=$?
+[ "$rc" = 0 ] && [ -L "$EC/link" ] && v2on "$EC/target" && [ "$(stat -c %a "$EC/target")" = 640 ] \
+  && pass "helper: symlink and mode kept" || bad "symlink rc=$rc"
+rc=0; ES "$EC/new.toml" || rc=$?
+[ "$rc" = 0 ] && v2on "$EC/new.toml" && [ "$(stat -c %a "$EC/new.toml")" = 600 ] && pass "helper: new file, mode 600" || bad "new file rc=$rc"
+printf 'model = "x"\n\n[tui]\ntheme = "dark"\n' > "$EC/tui"
+rc=0; ES "$EC/tui" || rc=$?
+[ "$rc" = 0 ] && v2on "$EC/tui" && printf 'top = 1\n' >> "$EC/tui" \
+  && python3 -c 'import sys,tomllib; t=tomllib.load(open(sys.argv[1],"rb")); sys.exit(0 if t["tui"]["top"]==1 and "top" not in t["features"]["multi_agent_v2"] else 1)' "$EC/tui" \
+  && [ "$(grep -n 'multi_agent_v2' "$EC/tui" | head -1 | cut -d: -f1)" -lt "$(grep -n '^\[tui\]' "$EC/tui" | cut -d: -f1)" ] \
+  && pass "helper: setting goes above the first header" || { bad "tui rc=$rc"; cat "$EC/tui"; }
+cp "$EC/tui" "$EC/tui.orig"; rc=0; ES "$EC/tui" || rc=$?
+[ "$rc" = 2 ] && cmp -s "$EC/tui" "$EC/tui.orig" && pass "helper: already on, rc 2, no change" || bad "rerun rc=$rc"
 
 n="$(grep -c 'snapshot.sh' "$HOME/.fake-crontab" 2>/dev/null || true)"
 [ "$n" = 1 ] && pass "snapshot cron line once" || bad "cron lines: $n"

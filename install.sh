@@ -476,8 +476,20 @@ profile="$(cat <<EOF
 - Owner's timezone: $CAI_TZ. Speak to the owner in: $CAI_LANGUAGE.
 EOF
 )"
-replace_block "$workspace/AGENTS.md" "$MD_BEGIN" "$MD_END" \
-  "$profile"$'\n\n'"$(cat "$ROOT/templates/agents-overlay.md")"
+# Subagents (multi_agent_v2) in Codex's config: /doctor wants the [features.multi_agent_v2]
+# table with a hint text. The helper writes only a result that parses and keeps every other
+# setting; the owner's own multi_agent_v2 choice is kept. The dispatcher rule in AGENTS.md
+# tells the agent to use subagents, so it goes in only when they are on.
+for t in agents-overlay.md dispatcher.md; do [ -s "$ROOT/templates/$t" ] || die "missing templates/$t"; done
+overlay="$(cat "$ROOT/templates/agents-overlay.md")"
+rc=0; python3 "$ROOT/lib/enable-subagents.py" "$CODEX_HOME/config.toml" "$ROOT/templates/multi-agent.toml" || rc=$?
+case "$rc" in
+  0|2) say "subagents: on"; overlay+=$'\n\n'"$(cat "$ROOT/templates/dispatcher.md")" ;;
+  3) say "subagents: off by your multi_agent_v2 setting, kept" ;;
+  *) say "subagents: $CODEX_HOME/config.toml left as is (code $rc), /doctor shows what to add" ;;
+esac
+replace_block "$workspace/AGENTS.md" "$MD_BEGIN" "$MD_END" "$profile"$'\n\n'"$overlay"
+
 
 # Codex's own instructions file: /doctor wants it present and locked by root (chattr +i).
 [ -e "$CODEX_HOME/AGENTS.md" ] || printf '# Owner instructions for Codex\n' > "$CODEX_HOME/AGENTS.md"
