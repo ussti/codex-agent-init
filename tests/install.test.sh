@@ -124,6 +124,13 @@ compgen -G "$HOME/.codex/skills-replaced/gws.*" >/dev/null \
 grep -q 'AGENT_KEYS_FILE=' "$HOME/.local/bin/agent-keys" 2>/dev/null \
   && pass "agent-keys shim points at the key file" || bad "agent-keys shim missing"
 
+# The plugin's skill tells the agent to run `brain`, but the plugin ships only its source.
+printf '#!/bin/sh\nprintf "%%s|" "$@"\n' > "$FAKEBIN/bun"
+out="$(env -i PATH=/usr/bin:/bin HOME="$HOME" sh -c '. "$HOME/.profile" && brain remember "two words"' 2>&1)" || true
+[ "$out" = "$HOME/.local/share/codex-agent-init/plugin/codex-brain/bin/brain.ts|remember|two words|" ] \
+  && pass "brain command runs the plugin's memory CLI" || bad "brain: $out"
+printf '#!/bin/sh\nexit 0\n' > "$FAKEBIN/bun"
+
 n="$(grep -c '^# codex-agent-init:begin' "$HOME/.profile" 2>/dev/null || true)"
 [ "$n" = 1 ] && pass "profile block once" || bad "profile blocks: $n"
 
