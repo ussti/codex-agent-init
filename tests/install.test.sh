@@ -48,6 +48,7 @@ cat > "$PSRC/install.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$@" > "$HOME/plugin-args"
+echo "${XDG_RUNTIME_DIR:-unset}" > "$HOME/plugin-xdg"
 ws=""; while (( $# )); do [ "$1" = --workspace ] && ws="$2"; shift; done
 d="$(cd "$(dirname "$0")" && pwd)"; mkdir -p "$d/plugin"
 [ -e "$d/plugin/.env" ] || { printf 'TELEGRAM_BOT_TOKEN=x\nKROT_ACK_REACTION=off\n' > "$d/plugin/.env"; chmod 600 "$d/plugin/.env"; }
@@ -94,6 +95,11 @@ grep -q '^== Done. Agent .Test.' "$T/out1" && pass "done summary printed" || bad
 python3 -c 'import re,sys; sys.exit(1 if re.search("[А-Яа-яЁё]", open(sys.argv[1]).read()) else 0)' "$T/out1" \
   && pass "screen output is English" || { bad "Russian on screen"; grep '[А-Яа-я]' "$T/out1" | head -3; }
 n="$(wc -l < "$T/out1")"; [ "$n" -le 30 ] && pass "short output ($n lines)" || bad "output $n lines"
+# `su - user` leaves XDG_RUNTIME_DIR unset: install.sh must find the user's runtime folder
+mkdir -p "$T/run/$(id -u)"
+rc=0; env -u XDG_RUNTIME_DIR CAI_RUNTIME_BASE="$T/run" bash -c "$(declare -f run_install); EXTRA=(); T='$T'; FAKEBIN='$FAKEBIN'; PSRC='$PSRC'; KIT_CHECKOUT='$KIT_CHECKOUT'; ROOT='$ROOT'; run_install" > "$T/out-xdg" 2>&1 || rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$HOME/plugin-xdg")" = "$T/run/$(id -u)" ] && pass "su without XDG_RUNTIME_DIR: runtime folder found" \
+  || bad "XDG_RUNTIME_DIR not set for the plugin (rc=$rc): $(cat "$HOME/plugin-xdg")"
 EXTRA=(--hooks --approval-mode never)
 rc=0; run_install > "$T/out2" 2>&1 || rc=$?
 EXTRA=()
