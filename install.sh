@@ -369,6 +369,13 @@ exec python3 "$KIT_WS/kit/bin/agent-telegram" "\$@" --runtime codex --codex-home
   --secrets-dir "$CONF_DIR" --restart-hint "systemctl --user restart $UNIT"
 EOF
 chmod 755 "$LOCAL_BIN/agent-telegram"
+# The plugin's memory skill calls `brain`, but the plugin ships only its source.
+cat > "$LOCAL_BIN/brain" <<EOF
+#!/bin/sh
+# The agent's long-term memory (the plugin's codex-brain). Written by codex-agent-init.
+exec "$(command -v bun)" "$PLUGIN_DIR/codex-brain/bin/brain.ts" "\$@"
+EOF
+chmod 755 "$LOCAL_BIN/brain"
 
 # replace_block FILE BEGIN END TEXT: put TEXT between the BEGIN/END marker lines in FILE,
 # once, keeping the rest. Markers must be comments in the file's own syntax.
