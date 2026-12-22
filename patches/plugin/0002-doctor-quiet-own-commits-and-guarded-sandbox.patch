@@ -1,0 +1,74 @@
+diff --git a/plugin/scripts/doctor.ts b/plugin/scripts/doctor.ts
+index a4589d4..b81660f 100644
+--- a/plugin/scripts/doctor.ts
++++ b/plugin/scripts/doctor.ts
+@@ -164,7 +164,9 @@ function sandboxCheck(probe: SandboxProbe, fullAccess: boolean): Check {
+   const problem = sandboxProblem(probe)
+   if (problem) {
+     return fullAccess
+-      ? { status: 'warning', message: `${problem} Ходам владельца с полным доступом она не нужна, но ограниченные ходы команд не выполнят. ${sandboxFix(probe)}` }
++      // Full access is written only while the guard hooks are active (setup-final-check stays silent here too):
++      // the owner's turns do not use the sandbox, so this is a fact, not a problem to fix.
++      ? { status: 'info', message: `${problem} Ходы владельца идут с полным доступом под защитой хуков, песочница им не нужна.` }
+       : { status: 'error', blocking: false, message: `${problem} Агент отвечает, но ни одна его команда не запустится. ${sandboxFix(probe)}` }
+   }
+   return probe.status === 'ok'
+diff --git a/plugin/src/codex/doctor-command.ts b/plugin/src/codex/doctor-command.ts
+index e3785b8..e9b6941 100644
+--- a/plugin/src/codex/doctor-command.ts
++++ b/plugin/src/codex/doctor-command.ts
+@@ -518,7 +518,13 @@ async function compareRemote(git: Git, env: DoctorOptions['env'], report: Doctor
+     report.problems.push({ text: `Версия моста отличается от GitHub (${source}).`, fix: update })
+     return
+   }
+-  const [ahead, behind] = [Number(match[1]), Number(match[2])]
++  const [rawAhead, behind] = [Number(match[1]), Number(match[2])]
++  // codex-agent-init commits its own small patches on top of the pin ("codex-agent-init: <name>"):
++  // they are part of the install, not the owner's edits, so they do not count as commits ahead.
++  const subjects = rawAhead > 0 ? await git(['log', '--format=%s', `${remoteId}..${headId}`]) : undefined
++  const installer = subjects?.code === 0
++    ? subjects.stdout.split('\n').filter(line => line.startsWith('codex-agent-init: ')).length : 0
++  const ahead = rawAhead - installer
+   if (behind > 0) {
+     report.problems.push({
+       text: `Мост отстаёт от GitHub на ${commits(behind)} (${source}).`,
+diff --git a/plugin/tests/codex/doctor-command.test.ts b/plugin/tests/codex/doctor-command.test.ts
+index fadf09b..55af556 100644
+--- a/plugin/tests/codex/doctor-command.test.ts
++++ b/plugin/tests/codex/doctor-command.test.ts
+@@ -225,6 +225,20 @@ test('[R21] doctor counts the commits the installed bridge is behind GitHub', as
+   expect(text).toContain('./update.sh')
+ })
+ 
++test('doctor does not count codex-agent-init patch commits as commits ahead of GitHub', async () => {
++  const { repo } = fixture()
++  writeFileSync(join(repo, 'patched.txt'), 'patch\n')
++  git(repo, 'add', 'patched.txt')
++  git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'codex-agent-init: 0001-fake')
++  const ours = await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion })
++  expect(ours.problems).toHaveLength(0)
++  writeFileSync(join(repo, 'owner.txt'), 'mine\n')
++  git(repo, 'add', 'owner.txt')
++  git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'owner change')
++  const text = formatDoctorReport(await collectDoctorReport({ repo, env: {}, doctor: healthy, codexVersion }))
++  expect(text).toContain('есть 1 коммит, которых нет на GitHub')
++})
++
+ test('[R21] doctor lists local edits by file name only and hides secret paths', async () => {
+   const { repo } = fixture()
+   writeFileSync(join(repo, 'README.md'), 'PRIVATE_EDIT_CONTENT\n')
+diff --git a/plugin/tests/codex/sandbox-probe.test.ts b/plugin/tests/codex/sandbox-probe.test.ts
+index 7390e8f..c7eba44 100644
+--- a/plugin/tests/codex/sandbox-probe.test.ts
++++ b/plugin/tests/codex/sandbox-probe.test.ts
+@@ -265,7 +265,9 @@ describe('doctor and the installers', () => {
+     expect(found).toMatchObject({ status: 'error', blocking: false })
+     expect(found?.message).not.toContain('\n')
+     const full = await doctor({ KROT_CODEX_SANDBOX: 'danger-full-access' }, userns)
+-    expect(full.find(check => check.message.includes(UID_MAP))?.status).toBe('warning')
++    // Full access under active guards: a fact line, not a problem the owner has to act on.
++    expect(full.find(check => check.message.includes(UID_MAP))?.status).toBe('info')
++    expect(full.some(check => check.message.includes(UID_MAP) && check.message.includes('sudo'))).toBe(false)
+     const refused = await doctor({ KROT_CODEX_SANDBOX: 'danger-full-access', KROT_CODEX_SANDBOX_FALLBACK: 'x' }, userns)
+     expect(refused.find(check => check.message.includes(UID_MAP))?.status).toBe('error')
+     // install.sh has no --full-access option: the fix must be a command that works.
