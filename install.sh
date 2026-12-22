@@ -20,7 +20,8 @@ umask 077
 # still runs (linger), so point the variable at its runtime folder when that exists.
 RUNTIME_BASE="${CAI_RUNTIME_BASE:-/run/user}"
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$RUNTIME_BASE/$(id -u)" ]; then
-  export XDG_RUNTIME_DIR="$RUNTIME_BASE/$(id -u)"
+  XDG_RUNTIME_DIR="$RUNTIME_BASE/$(id -u)"
+  export XDG_RUNTIME_DIR
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
